@@ -164,6 +164,13 @@ def load_prev():
     except Exception:
         return None
 
+STATUS_OUT = 'status-trial.json'
+def write_status(now, ok, problems):
+    try: old = json.load(open(STATUS_OUT, encoding='utf-8'))
+    except Exception: old = {}
+    st = {'schema': 1, 'lastRun': now.isoformat(), 'lastOk': now.isoformat() if ok else old.get('lastOk'), 'ok': ok, 'problems': problems}
+    json.dump(st, open(STATUS_OUT, 'w', encoding='utf-8'), ensure_ascii=False, separators=(',', ':'))
+
 def main():
     prev = load_prev()
     now = dt.datetime.now(dt.timezone.utc)
@@ -245,6 +252,20 @@ def main():
     allm.sort(key=lambda m: (m['kickoff'], m['id']))
     if len(allm) < 50:
         sys.exit('refusing to write a tiny file (%d)' % len(allm))
+    # validate before publish: never replace a good file with a clearly worse one
+    problems = []
+    if not base_ok: problems.append('espn source failed, kept previous ESPN matches')
+    if not egy_ok: problems.append('goal source failed, kept previous Egypt matches')
+    if prev:
+        pm = [m for m in prev.get('matches', []) if m.get('day', '') >= from_day]
+        if pm and len(allm) < 0.6 * len(pm):
+            write_status(now, False, problems + ['new file has %d matches vs %d before, kept old file' % (len(allm), len(pm))])
+            sys.exit('validation failed: far fewer matches, old file kept')
+        lost = {m.get('leagueId') for m in pm} - {m.get('leagueId') for m in allm}
+        if lost:
+            write_status(now, False, problems + ['league(s) vanished: ' + ','.join(sorted(str(x) for x in lost)) + ', old file kept'])
+            sys.exit('validation failed: league missing, old file kept')
+    write_status(now, True, problems)
     out = {'schema': 1, 'generatedAt': now.isoformat(), 'timezone': 'Africa/Cairo', 'partial': not (base_ok and egy_ok),
            'fromDay': from_day, 'throughDay': through_day, 'sources': sources, 'matches': allm}
     try:
