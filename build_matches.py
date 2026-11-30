@@ -9,6 +9,7 @@ BASE_URL = 'https://raw.githubusercontent.com/cibrahim258654-sys/ibrahimtv-confi
 API = 'https://api.goal-api.com/v1'
 EGY_LEAGUE = 'cmr77dwd000irrx06go0ax033'
 OUT = 'matches-trial.json'
+DETAILS_OUT = 'details-trial.json'
 KEY = os.environ.get('GOAL_API_KEY', '').strip()
 HOURLY = os.environ.get('FULL_OVERLAY', '') == '1' or dt.datetime.now(dt.timezone.utc).minute < 15
 state = {'remaining': None, 'calls': 0}
@@ -79,7 +80,7 @@ def egypt_match(x):
     m = {'id': 'goal-' + x['id'], 'league': 'الدوري المصري', 'leagueId': 'egy.1', 'home': AR.get(home, home), 'away': AR.get(away, away),
          'kickoff': x['kickoffUtc'].replace('.000Z', 'Z')[:16] + 'Z', 'day': cairo_day(x['kickoffUtc']),
          'homeLogo': x.get('teamHomeBadge') or '', 'awayLogo': x.get('teamAwayBadge') or '', 'homeColor': 'bc263a', 'awayColor': '246760',
-         'priority': pr, 'source': 'goal-api'}
+         'priority': pr, 'source': 'goal-api', 'homeId': x.get('homeTeamId') or '', 'awayId': x.get('awayTeamId') or ''}
     apply_live(m, x)
     if x.get('matchRound'): m['round'] = str(x['matchRound'])
     if x.get('matchStadium'): m['venue'] = x['matchStadium']
@@ -93,6 +94,69 @@ def apply_live(m, x):
         h, a = to_int(x.get('homeTeamScore')), to_int(x.get('awayTeamScore'))
         if h is not None and a is not None: m['homeScore'], m['awayScore'] = h, a
     if st == 'LIVE' and x.get('matchMinute'): m['minute'] = str(x['matchMinute'])
+
+
+def shape_events(j):
+    out = []
+    for e in (j or {}).get('data', []):
+        if e.get('type') != 'GOAL': continue
+        side = 'h' if e.get('homeScorer') else 'a'
+        out.append({'t': str(e.get('time') or ''), 's': side, 'p': e.get('homeScorer') or e.get('awayScorer') or '',
+                    'a': e.get('homeAssist') or e.get('awayAssist') or '', 'sc': e.get('score') or ''})
+    return out
+
+def shape_side(side):
+    side = side or {}
+    def pl(r): return {'n': str(r.get('lineupNumber') or ''), 'name': r.get('lineupPlayer') or '', 'pos': r.get('playerPosition') or ''}
+    return {'start': [pl(r) for r in side.get('startingLineups', [])], 'subs': [pl(r) for r in side.get('substitutes', [])],
+            'coach': ((side.get('coach') or [{}])[0].get('lineupPlayer') or '')}
+
+def shape_lineups(j):
+    d = (j or {}).get('data', {})
+    return {'home': shape_side(d.get('home')), 'away': shape_side(d.get('away'))}
+
+def shape_stats(j):
+    d = ((j or {}).get('data') or {}).get('match') or {}
+    return [{'k': r.get('type'), 'h': r.get('home'), 'a': r.get('away')} for r in d.get('fullTime', []) if r.get('type')]
+
+def shape_h2h(j):
+    rows = ((j or {}).get('data') or {}).get('directMatches') or []
+    rows = sorted(rows, key=lambda r: r.get('match_date') or '', reverse=True)[:5]
+    return [{'d': r.get('match_date'), 'h': r.get('match_hometeam_name'), 'a': r.get('match_awayteam_name'),
+             'hs': r.get('match_hometeam_score'), 'as': r.get('match_awayteam_score')} for r in rows]
+
+def build_details(egy, now):
+    """Details for Egyptian matches only: live / finished (last 3 days) / starting within 48h. Cached between runs."""
+    try: prev = json.load(open(DETAILS_OUT, encoding='utf-8')).get('details', {})
+    except Exception: prev = {}
+    out = {}; calls0 = state['calls']
+    def budget_ok(): return state['calls'] - calls0 < 60 and (state['remaining'] is None or state['remaining'] > 150)
+    for m in sorted(egy, key=lambda m: m['kickoff']):
+        gid = m['id'].replace('goal-', '', 1)
+        ko = parse(m['kickoff']); delta = (ko - now).total_seconds()
+        st = m.get('status')
+        want = st == 'LIVE' or (st == 'FINISHED' and delta > -3 * 86400) or (st != 'FINISHED' and 0 <= delta < 48 * 3600) or (st != 'FINISHED' and -3 * 3600 < delta < 0)
+        if not want:
+            if gid in prev and delta > -10 * 86400: out[gid] = prev[gid]
+            continue
+        e = dict(prev.get(gid, {}))
+        try:
+            if st == 'LIVE' or (st == 'FINISHED' and not e.get('final')):
+                if not budget_ok(): out[gid] = e; continue
+                e['events'] = shape_events(goal(f'/fixtures/{gid}/events'))
+                e['stats'] = shape_stats(goal(f'/fixtures/{gid}/statistics'))
+                e['lineups'] = shape_lineups(goal(f'/fixtures/{gid}/lineups'))
+                e['final'] = st == 'FINISHED'
+            elif st != 'FINISHED':
+                lu = e.get('lineups') or {}
+                if not (lu.get('home') or {}).get('start') and budget_ok():
+                    e['lineups'] = shape_lineups(goal(f'/fixtures/{gid}/lineups'))
+            if not e.get('h2h') and m.get('homeId') and m.get('awayId') and budget_ok():
+                e['h2h'] = shape_h2h(goal(f"/h2h/{m['homeId']}/{m['awayId']}"))
+        except Exception as ex:
+            print('details failed for', gid, ex)
+        if e: out[gid] = e
+    return out
 
 def load_prev():
     try:
@@ -130,14 +194,14 @@ def main():
         for x in upcoming + recent:
             if x.get('leagueYear') != '2026/2027': continue
             seen[x['id']] = x
-        egy = [egypt_match(x) for x in seen.values() if from_day <= cairo_day(x['kickoffUtc']) <= through_day]
+        egy = [egypt_match(x) for x in seen.values() if from_day <= cairo_day(x['kickoffUtc'])]
         if len(egy) < 5: raise RuntimeError('too few egypt matches')
         sources['egypt'] = {'status': 'ok', 'fetchedAt': now.isoformat(), 'sourceUrl': 'https://goal-api.com/coverage/egypt-premier-league-api', 'license': 'GOAL API free tier', 'latestDay': max(m['day'] for m in egy)}
     except Exception as e:
         egy_ok = False
         print('egypt failed', e)
         if prev:
-            egy = [m for m in prev['matches'] if m.get('leagueId') == 'egy.1' and from_day <= m['day'] <= through_day]
+            egy = [m for m in prev['matches'] if m.get('leagueId') == 'egy.1' and from_day <= m['day']]
             sources['egypt'] = dict(prev.get('sources', {}).get('egypt', {}), status='stale')
         else:
             sources['egypt'] = {'status': 'unavailable'}
@@ -173,11 +237,22 @@ def main():
             if best[1].get('matchRound') and not m.get('round'): m['round'] = str(best[1]['matchRound'])
             if best[1].get('matchStadium'): m['venue'] = best[1]['matchStadium']
     allm = others + egy
+    details = {}
+    try:
+        details = build_details(egy, now) if (egy_ok and KEY) else json.load(open(DETAILS_OUT, encoding='utf-8')).get('details', {})
+    except Exception as ex:
+        print('details step failed', ex)
     allm.sort(key=lambda m: (m['kickoff'], m['id']))
     if len(allm) < 50:
         sys.exit('refusing to write a tiny file (%d)' % len(allm))
     out = {'schema': 1, 'generatedAt': now.isoformat(), 'timezone': 'Africa/Cairo', 'partial': not (base_ok and egy_ok),
            'fromDay': from_day, 'throughDay': through_day, 'sources': sources, 'matches': allm}
+    try:
+        old = json.load(open(DETAILS_OUT, encoding='utf-8'))
+    except Exception:
+        old = None
+    if details != (old or {}).get('details') or not old:
+        json.dump({'schema': 1, 'generatedAt': now.isoformat(), 'details': details}, open(DETAILS_OUT, 'w', encoding='utf-8'), ensure_ascii=False, separators=(',', ':'))
     # only rewrite when content changed or the file is older than 60 minutes
     def core(o): return json.dumps({k: v for k, v in o.items() if k not in ('generatedAt',)}, sort_keys=True, ensure_ascii=False)
     if prev and core(prev) == core(out):
